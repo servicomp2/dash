@@ -8759,7 +8759,8 @@ namespace Tqdev\PhpCrudApi\Middleware {
                 if ($path == 'login') {
                     $users = $this->db->selectAll($table, $columnNames, $condition, $columnOrdering, 0, 1);
                     foreach ($users as $user) {
-                        if (password_verify($password, $user[$passwordColumnName]) == 1) {
+                        // Un usuario borrado lógicamente no puede entrar
+                        if (empty($user['deleted_at']) && password_verify($password, $user[$passwordColumnName]) == 1) {
                             if (!headers_sent()) {
                                 session_regenerate_id(true);
                             }
@@ -9200,6 +9201,222 @@ namespace Tqdev\PhpCrudApi\Middleware {
     use Tqdev\PhpCrudApi\Controller\Responder;
     use Tqdev\PhpCrudApi\Mailer;
 
+    /**
+     * Reglas de acceso de DASH API. GuardMiddleware carga el usuario de cada
+     * petición y los métodos estáticos son los manejadores de authorization,
+     * multiTenancy, validation y sanitation.
+     */
+    class Access
+    {
+        private const ATTEMPTS_TABLE = 'login_attempts';
+        private const LOG_TABLE = 'api_logs';
+
+        /** @var ReflectionService|null */
+        public static $reflection = null;
+        public static $userId = null;
+        public static $userEmail = null;
+        public static $isAdmin = false;
+        public static $isDocument = false;
+
+        public static function setting(string $name, string $default = ''): string
+        {
+            $value = getenv($name);
+            return ($value === false || $value === '') ? $default : $value;
+        }
+
+        public static function usersTable(): string
+        {
+            return self::identifier(self::setting('USERS_TABLE', 'users'));
+        }
+
+        public static function roleColumn(): string
+        {
+            return self::identifier(self::setting('ROLE_COLUMN', 'role'));
+        }
+
+        public static function identifier(string $name): string
+        {
+            if (!preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $name)) {
+                throw new \RuntimeException('Nombre de tabla o columna no válido en la configuración');
+            }
+            return $name;
+        }
+
+        private static function listSetting(string $name): array
+        {
+            return array_filter(array_map('trim', explode(',', self::setting($name))));
+        }
+
+        public static function hasColumn(string $tableName, string $column): bool
+        {
+            return self::$reflection !== null
+                && self::$reflection->hasTable($tableName)
+                && self::$reflection->getTable($tableName)->hasColumn($column);
+        }
+
+        /** authorization.tableHandler */
+        public static function table(string $operation, string $tableName): bool
+        {
+            $isRead = in_array($operation, ['list', 'read'], true);
+            if ($tableName === self::ATTEMPTS_TABLE) {
+                return false;
+            }
+            if (self::$isDocument) {
+                return true;
+            }
+            if ($tableName === self::LOG_TABLE) {
+                // La auditoría solo se lee, y solo por administradores
+                return self::$isAdmin && ($isRead || !in_array($operation, ['create', 'update', 'delete', 'increment'], true));
+            }
+            if ($tableName === self::usersTable()) {
+                if ($operation === 'increment') {
+                    return false;
+                }
+                return self::$isAdmin || !in_array($operation, ['create', 'delete'], true);
+            }
+            if (self::$isAdmin) {
+                return true;
+            }
+            if (in_array($tableName, self::listSetting('ADMIN_TABLES'), true)) {
+                return false;
+            }
+            if (in_array($tableName, self::listSetting('READONLY_TABLES'), true)) {
+                return !in_array($operation, ['create', 'update', 'delete', 'increment'], true);
+            }
+            return true;
+        }
+
+        /** authorization.columnHandler: la contraseña nunca se devuelve */
+        public static function column(string $operation, string $tableName, string $columnName): bool
+        {
+            if ($tableName === self::usersTable() && $columnName === 'password') {
+                return !in_array($operation, ['list', 'read'], true);
+            }
+            return true;
+        }
+
+        /** authorization.recordHandler: filtros obligatorios sobre las filas */
+        public static function records(string $operation, string $tableName): string
+        {
+            $filters = [];
+            if (self::hasColumn($tableName, 'deleted_at')) {
+                $filters[] = 'filter=deleted_at,is,null';
+            }
+            if (!self::$isAdmin && $tableName === self::usersTable()) {
+                $pk = self::$reflection->getTable($tableName)->getPk()->getName();
+                $filters[] = 'filter=' . $pk . ',eq,' . rawurlencode((string) self::$userId);
+            }
+            return implode('&', $filters);
+        }
+
+        /** multiTenancy.handler: cada usuario ve y modifica solo sus filas */
+        public static function owner(string $operation, string $tableName): array
+        {
+            $column = self::setting('OWNER_COLUMN');
+            if ($column === '' || self::$isAdmin || $tableName === self::usersTable()) {
+                return [];
+            }
+            return [$column => self::$userId];
+        }
+
+        /** validation.handler (solo la tabla de usuarios) */
+        public static function validate(string $operation, string $tableName, array $column, $value, array $context)
+        {
+            if ($column['name'] === 'password') {
+                $minimum = (int) self::setting('PASSWORD_MIN_LENGTH', '12');
+                if (!is_string($value) || strlen($value) < $minimum) {
+                    return "La contraseña debe tener al menos $minimum caracteres";
+                }
+            }
+            return true;
+        }
+
+        /** sanitation.handler (solo la tabla de usuarios): la contraseña siempre se cifra */
+        public static function sanitize(string $operation, string $tableName, array $column, $value)
+        {
+            if ($column['name'] === 'password' && is_string($value)) {
+                return password_hash($value, PASSWORD_DEFAULT);
+            }
+            return $value;
+        }
+    }
+
+    class GuardMiddleware extends Middleware
+    {
+        private $db;
+        private $reflection;
+
+        public function __construct(Router $router, Responder $responder, Config $config, string $middleware, ReflectionService $reflection, GenericDB $db)
+        {
+            parent::__construct($router, $responder, $config, $middleware);
+            $this->reflection = $reflection;
+            $this->db = $db;
+        }
+
+        public function process(ServerRequestInterface $request, RequestHandlerInterface $next): ResponseInterface
+        {
+            $path = RequestUtils::getPathSegment($request, 1);
+            $method = $request->getMethod();
+            Access::$reflection = $this->reflection;
+            Access::$isDocument = ($path === 'openapi');
+
+            // El SDK necesita leer la estructura; modificarla nunca está permitido
+            if ($path === 'columns' && $method !== 'GET') {
+                return $this->responder->error(ErrorCode::OPERATION_FORBIDDEN, $method);
+            }
+
+            $email = $_SESSION['claims']['sub'] ?? null;
+            if ($email === null) {
+                if ($path === 'openapi') {
+                    return $next->handle($request);
+                }
+                return $this->responder->error(ErrorCode::AUTHENTICATION_REQUIRED, '');
+            }
+
+            // Se consulta en cada petición: borrar o degradar un usuario tiene efecto inmediato
+            $table = Access::usersTable();
+            $user = $this->db->query("SELECT * FROM $table WHERE email = ?", [$email])->fetch(\PDO::FETCH_ASSOC);
+            if (!$user || !empty($user['deleted_at'])) {
+                return $this->responder->error(ErrorCode::AUTHENTICATION_REQUIRED, '');
+            }
+            $pk = $this->reflection->getTable($table)->getPk()->getName();
+            $role = Access::roleColumn();
+            Access::$userId = $user[$pk];
+            Access::$userEmail = $email;
+            Access::$isAdmin = isset($user[$role]) && $user[$role] === Access::setting('ADMIN_ROLE', 'admin');
+
+            if ($path === 'records' && !Access::$isAdmin && in_array($method, ['POST', 'PUT', 'PATCH'], true)) {
+                $request = $this->removeProtectedFields($request);
+            }
+            return $next->handle($request);
+        }
+
+        private function removeProtectedFields(ServerRequestInterface $request): ServerRequestInterface
+        {
+            $body = $request->getParsedBody();
+            if ($body === null) {
+                return $request;
+            }
+            $protected = ['deleted_at'];
+            if (RequestUtils::getPathSegment($request, 2) === Access::usersTable()) {
+                $protected = array_merge($protected, ['password', 'email', Access::roleColumn()]);
+            }
+            $multiple = is_array($body);
+            $records = $multiple ? $body : [$body];
+            foreach ($records as $record) {
+                if (!is_object($record)) {
+                    continue;
+                }
+                foreach (array_keys(get_object_vars($record)) as $field) {
+                    if (in_array(strtolower($field), array_map('strtolower', $protected), true)) {
+                        unset($record->$field);
+                    }
+                }
+            }
+            return $request->withParsedBody($multiple ? $records : $records[0]);
+        }
+    }
+
     class LoggingMiddleware extends Middleware
     {
         private $db;
@@ -9210,18 +9427,35 @@ namespace Tqdev\PhpCrudApi\Middleware {
             $this->ensureTable();
         }
 
-        private function ensureTable() {
+        private function ensureTable()
+        {
             try {
                 $this->db->query("CREATE TABLE IF NOT EXISTS api_logs (
-                    id INT AUTO_INCREMENT PRIMARY KEY, 
-                    user_email VARCHAR(255), 
-                    operation VARCHAR(10), 
-                    table_name VARCHAR(255), 
-                    record_id VARCHAR(255), 
-                    data LONGTEXT, 
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    user_email VARCHAR(255),
+                    operation VARCHAR(10),
+                    table_name VARCHAR(255),
+                    record_id VARCHAR(255),
+                    data LONGTEXT,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )", []);
-            } catch (\Exception $e) {}
+            } catch (\Exception $e) {
+                error_log('DASH API, auditoría: ' . $e->getMessage());
+            }
+        }
+
+        /** Oculta contraseñas y tokens antes de guardarlos */
+        private function redact($data)
+        {
+            if (!is_array($data) && !is_object($data)) {
+                return $data;
+            }
+            $clean = [];
+            foreach ((array) $data as $key => $value) {
+                $secret = preg_match('/pass|token|secret/i', (string) $key);
+                $clean[$key] = $secret ? '***' : $this->redact($value);
+            }
+            return $clean;
         }
 
         public function process(ServerRequestInterface $request, RequestHandlerInterface $next): ResponseInterface
@@ -9230,46 +9464,41 @@ namespace Tqdev\PhpCrudApi\Middleware {
             $path = RequestUtils::getPathSegment($request, 1);
             $tableName = RequestUtils::getPathSegment($request, 2);
             $recordId = RequestUtils::getPathSegment($request, 3);
-            
-            // Capturar datos ANTES de que el stream se consuma (aunque getParsedBody suele estar cacheado)
             $inputData = $request->getParsedBody();
-            
+
             $response = $next->handle($request);
-            
+
             if ($path == 'records' && in_array($method, ['POST', 'PUT', 'PATCH', 'DELETE'])) {
                 if ($response->getStatusCode() == 200 || $response->getStatusCode() == 201) {
-                    $userEmail = 'guest';
-                    if (isset($_SESSION['user']) && is_array($_SESSION['user'])) {
-                        $userEmail = $_SESSION['user']['email'] ?? ($_SESSION['user']['username'] ?? 'user');
-                    }
-                    
                     if ($method == 'POST') {
                         $newId = $response->getBody()->getContents();
                         $response->getBody()->rewind();
-                        if (is_numeric($newId) || (strlen($newId) > 0 && strlen($newId) < 100)) {
+                        if (strlen($newId) > 0 && strlen($newId) < 100) {
                             $recordId = $newId;
                         }
                     }
 
                     try {
                         $this->db->query("INSERT INTO api_logs (user_email, operation, table_name, record_id, data) VALUES (?, ?, ?, ?, ?)", [
-                            $userEmail, 
-                            $method, 
-                            $tableName, 
-                            $recordId, 
-                            json_encode($inputData, JSON_UNESCAPED_UNICODE)
+                            Access::$userEmail ?? 'guest',
+                            $method,
+                            $tableName,
+                            $recordId,
+                            json_encode($this->redact($inputData), JSON_UNESCAPED_UNICODE)
                         ]);
                     } catch (\Exception $e) {
-                        // Silently fail logging if DB error
+                        error_log('DASH API, auditoría: ' . $e->getMessage());
                     }
                 }
             }
 
-            // También guardamos en archivo para redundancia si está habilitado
+            // Copia en archivo, si está habilitada
             if (getenv('LOG_TRANSACTIONS') === 'true') {
                 $logFile = getenv('LOG_FILE') ?: 'logs/api_transactions.log';
                 $dir = dirname($logFile);
-                if (!is_dir($dir)) @mkdir($dir, 0755, true);
+                if (!is_dir($dir)) {
+                    @mkdir($dir, 0755, true);
+                }
                 $ip = $_SERVER['REMOTE_ADDR'] ?? '127.0.0.1';
                 $log = sprintf("[%s] %s %s - STATUS: %s - IP: %s\n", date('Y-m-d H:i:s'), $method, $request->getUri()->getPath(), $response->getStatusCode(), $ip);
                 @file_put_contents($logFile, $log, FILE_APPEND);
@@ -9288,32 +9517,56 @@ namespace Tqdev\PhpCrudApi\Middleware {
             $this->db = $db;
             $this->ensureTable();
         }
-        private function ensureTable() {
+
+        private function ensureTable()
+        {
             try {
                 $this->db->query("CREATE TABLE IF NOT EXISTS login_attempts (ip VARCHAR(45) PRIMARY KEY, attempts INT, last_attempt TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP)", []);
-            } catch (\Exception $e) {}
+            } catch (\Exception $e) {
+                error_log('DASH API, bloqueo de acceso: ' . $e->getMessage());
+            }
         }
+
         public function process(ServerRequestInterface $request, RequestHandlerInterface $next): ResponseInterface
         {
             $path = RequestUtils::getPathSegment($request, 1);
-            if ($path == 'login' && $request->getMethod() == 'POST') {
-                $ip = $_SERVER['REMOTE_ADDR'] ?? '127.0.0.1';
-                $stmt = $this->db->query("SELECT attempts, UNIX_TIMESTAMP(last_attempt) as last_ts FROM login_attempts WHERE ip = ?", [$ip]);
-                $row = $stmt->fetch();
-                $maxAttempts = (int)getenv('LOGIN_MAX_ATTEMPTS', 3);
-                $lockoutTime = (int)getenv('LOGIN_LOCKOUT_TIME', 900);
-                if ($row && $row['attempts'] >= $maxAttempts && (time() - $row['last_ts']) < $lockoutTime) {
-                    return $this->responder->error(ErrorCode::TEMPORARY_OR_PERMANENTLY_BLOCKED, 'IP bloqueada temporalmente por seguridad (3 intentos fallidos).');
-                }
-                $response = $next->handle($request);
-                if ($response->getStatusCode() != 200) {
-                    $this->db->query("INSERT INTO login_attempts (ip, attempts, last_attempt) VALUES (?, 1, CURRENT_TIMESTAMP) ON DUPLICATE KEY UPDATE attempts = attempts + 1, last_attempt = CURRENT_TIMESTAMP", [$ip]);
-                } else {
-                    $this->db->query("DELETE FROM login_attempts WHERE ip = ?", [$ip]);
-                }
-                return $response;
+            if (!in_array($path, ['login', 'password'], true) || $request->getMethod() !== 'POST') {
+                return $next->handle($request);
             }
-            return $next->handle($request);
+
+            $ip = $_SERVER['REMOTE_ADDR'] ?? '127.0.0.1';
+            $body = $request->getParsedBody();
+            $email = strtolower((string) ($body->email ?? $body->username ?? ''));
+            $maximum = (int) Access::setting('LOGIN_MAX_ATTEMPTS', '3');
+            $lockout = (int) Access::setting('LOGIN_LOCKOUT_TIME', '900');
+
+            // Dos contadores: por IP y cuenta, y otro más amplio por IP
+            // (para que no se pueda probar muchas cuentas desde el mismo origen)
+            $accountKey = substr(hash('sha256', "$ip|$email"), 0, 45);
+            $limits = [$accountKey => $maximum, $ip => $maximum * 10];
+
+            foreach ($limits as $key => $limit) {
+                $row = $this->db->query("SELECT attempts, UNIX_TIMESTAMP(last_attempt) AS last_ts FROM login_attempts WHERE ip = ?", [$key])->fetch();
+                if (!$row) {
+                    continue;
+                }
+                if (time() - $row['last_ts'] >= $lockout) {
+                    $this->db->query("DELETE FROM login_attempts WHERE ip = ?", [$key]);
+                } elseif ($row['attempts'] >= $limit) {
+                    return $this->responder->error(ErrorCode::TEMPORARY_OR_PERMANENTLY_BLOCKED, '');
+                }
+            }
+
+            $response = $next->handle($request);
+
+            if ($response->getStatusCode() === 200) {
+                $this->db->query("DELETE FROM login_attempts WHERE ip = ?", [$accountKey]);
+            } else {
+                foreach (array_keys($limits) as $key) {
+                    $this->db->query("INSERT INTO login_attempts (ip, attempts, last_attempt) VALUES (?, 1, CURRENT_TIMESTAMP) ON DUPLICATE KEY UPDATE attempts = attempts + 1, last_attempt = CURRENT_TIMESTAMP", [(string) $key]);
+                }
+            }
+            return $response;
         }
     }
 
@@ -9325,31 +9578,34 @@ namespace Tqdev\PhpCrudApi\Middleware {
             parent::__construct($router, $responder, $config, $middleware);
             $this->reflection = $reflection;
         }
+
         public function process(ServerRequestInterface $request, RequestHandlerInterface $next): ResponseInterface
         {
             $path = RequestUtils::getPathSegment($request, 1);
-            if ($path == 'records') {
-                $method = $request->getMethod();
-                $tableName = RequestUtils::getPathSegment($request, 2);
-                if ($this->reflection->hasTable($tableName)) {
-                    $table = $this->reflection->getTable($tableName);
-                    if ($table->hasColumn('deleted_at')) {
-                        if ($method == 'GET') {
-                            $params = RequestUtils::getParams($request);
-                            $params['filter'] = $params['filter'] ?? [];
-                            $params['filter'][] = 'deleted_at,is,null';
-                            $request = RequestUtils::setParams($request, $params);
-                        } elseif ($method == 'DELETE') {
-                            $id = RequestUtils::getPathSegment($request, 3);
-                            if ($id) {
-                                Mailer::send("Alerta DASH-API: Borrado Lógico", "Se ha realizado un Soft Delete en la tabla '$tableName' para el registro con ID: $id.\nIP Origen: " . ($_SERVER['REMOTE_ADDR'] ?? 'desconocida'));
-                                $request = $request->withMethod('PATCH')->withParsedBody(['deleted_at' => date('Y-m-d H:i:s')]);
-                            }
-                        }
-                    }
-                }
+            $tableName = RequestUtils::getPathSegment($request, 2);
+            $id = RequestUtils::getPathSegment($request, 3);
+            if ($path !== 'records' || $request->getMethod() !== 'DELETE' || $id === ''
+                || !$this->reflection->hasTable($tableName)
+                || !$this->reflection->getTable($tableName)->hasColumn('deleted_at')) {
+                return $next->handle($request);
             }
-            return $next->handle($request);
+
+            // DELETE se convierte en una actualización de deleted_at. Los filtros
+            // de acceso y de propietario siguen aplicándose a esa actualización.
+            $now = date('Y-m-d H:i:s');
+            $ids = explode(',', $id);
+            $records = [];
+            foreach ($ids as $unused) {
+                $records[] = (object) ['deleted_at' => $now];
+            }
+            $response = $next->handle($request->withMethod('PUT')->withParsedBody(count($ids) > 1 ? $records : $records[0]));
+
+            $result = (string) $response->getBody();
+            $response->getBody()->rewind();
+            if ($response->getStatusCode() === 200 && preg_match('/[1-9]/', $result)) {
+                Mailer::send("Alerta DASH-API: Borrado Lógico", "Se ha realizado un borrado lógico en la tabla '$tableName', registro(s): $id.\nUsuario: " . (Access::$userEmail ?? 'desconocido') . "\nIP de origen: " . ($_SERVER['REMOTE_ADDR'] ?? 'desconocida'));
+            }
+            return $response;
         }
     }
 }
@@ -9524,7 +9780,7 @@ namespace Tqdev\PhpCrudApi\Middleware {
             }
             $path = RequestUtils::getPathSegment($request, 1);
             $authenticationMode = $this->getProperty('mode', 'required');
-            if (in_array($path, ['openapi', 'login'])) {
+            if (in_array($path, ['openapi', 'login', 'register'])) {
                 $authenticationMode = 'optional';
             }
             $token = $this->getAuthorizationToken($request);
@@ -11493,6 +11749,10 @@ namespace Tqdev\PhpCrudApi\Record\Condition {
             if (count($parts) < 3) {
                 $parts[2] = '';
             }
+            // Un filtro sobre una columna inexistente u oculta se ignora
+            if (!$table->hasColumn($parts[0])) {
+                return $condition;
+            }
             $field = $table->getColumn($parts[0]);
             $command = $parts[1];
             $negate = false;
@@ -12757,6 +13017,9 @@ namespace Tqdev\PhpCrudApi {
                     case 'throttling':
                         new Middleware\ThrottlingMiddleware($router, $responder, $config, $middleware, $db);
                         break;
+                    case 'dashGuard':
+                        new Middleware\GuardMiddleware($router, $responder, $config, $middleware, $reflection, $db);
+                        break;
                     case 'softDelete':
                         new Middleware\SoftDeleteMiddleware($router, $responder, $config, $middleware, $reflection);
                         break;
@@ -13149,31 +13412,51 @@ namespace Tqdev\PhpCrudApi {
 
     require_once __DIR__ . '/vendor/autoload.php';
 
-    // .env Loader - Carga de variables de entorno
+    // .env: carga de variables de entorno
     if (file_exists(__DIR__ . '/.env')) {
         $lines = file(__DIR__ . '/.env', FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
         foreach ($lines as $line) {
             if (strpos(trim($line), '#') === 0) continue;
             $parts = explode('=', $line, 2);
             if (count($parts) === 2) {
-                putenv(trim($parts[0]) . '=' . trim($parts[1]));
-                $_ENV[trim($parts[0])] = trim($parts[1]);
+                $value = trim($parts[1]);
+                if (preg_match('/^(["\'])(.*)\1$/', $value, $quoted)) {
+                    $value = $quoted[2];
+                } else {
+                    // Comentario al final de la línea
+                    $value = rtrim(preg_replace('/\s+#.*$/', '', $value));
+                }
+                putenv(trim($parts[0]) . '=' . $value);
+                $_ENV[trim($parts[0])] = $value;
             }
         }
     }
 
     use Tqdev\PhpCrudApi\Api;
     use Tqdev\PhpCrudApi\Config\Config;
+    use Tqdev\PhpCrudApi\Middleware\Access;
     use Tqdev\PhpCrudApi\RequestFactory;
     use Tqdev\PhpCrudApi\ResponseUtils;
 
-    $appEnv = getenv('APP_ENV') ?: 'production';
+    $appEnv = Access::setting('APP_ENV', 'production');
     $enableOpenApi = ($appEnv === 'development' || getenv('ENABLE_OPENAPI') === 'true');
 
-    $controllers = 'records,status';
+    // Sin un secreto propio cualquiera podría fabricar tokens: no se arranca
+    $jwtSecret = Access::setting('JWT_SECRET');
+    if (strlen($jwtSecret) < 32) {
+        error_log('DASH API: define JWT_SECRET (mínimo 32 caracteres). Genera uno con: php generatekeys.php');
+        http_response_code(500);
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode(['code' => 9999, 'message' => 'Configuración incompleta del servidor']);
+        exit;
+    }
+
+    $controllers = 'records,columns,status';
     if ($enableOpenApi) {
         $controllers .= ',openapi';
     }
+
+    $usersTable = Access::usersTable();
 
     $config = new Config([
         'driver' => getenv('DB_DRIVER') ?: 'mysql',
@@ -13185,22 +13468,32 @@ namespace Tqdev\PhpCrudApi {
         'debug' => ($appEnv === 'development'),
         'controllers' => $controllers,
         'jsonOptions' => JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES,
-        'middlewares' => 'cors,logging,throttling,jwtAuth,dbAuth,softDelete',
-        'dbAuth.usersTable' => 'users',
+        // El orden importa: identificar, comprobar permisos y después actuar
+        'middlewares' => 'cors,logging,throttling,jwtAuth,dbAuth,dashGuard,multiTenancy,authorization,validation,sanitation,softDelete',
+        'cors.allowedOrigins' => Access::setting('ALLOWED_ORIGINS', '*'),
+        'dbAuth.usersTable' => $usersTable,
         'dbAuth.usernameColumn' => 'email',
         'dbAuth.passwordColumn' => 'password',
         'dbAuth.usernameFormField' => 'email',
         'dbAuth.passwordFormField' => 'password',
-        'jwtAuth.secret' => getenv('JWT_SECRET') ?: 'your_jwt_secret_key',
-        'jwtAuth.issuer' => getenv('JWT_ISSUER') ?: 'your_app_name',
-        'jwtAuth.ttl' => (int)(getenv('JWT_TTL') ?: 3600),
-        'openApiBase' => '{"info":{"title":"DASH API","version":"1.1.0"}}'
+        'dbAuth.passwordLength' => Access::setting('PASSWORD_MIN_LENGTH', '12'),
+        'dbAuth.registerUser' => getenv('ALLOW_REGISTER') === 'true' ? '1' : '',
+        'jwtAuth.secret' => $jwtSecret,
+        'jwtAuth.algorithms' => 'HS256',
+        'jwtAuth.issuer' => Access::setting('JWT_ISSUER', 'dash_api'),
+        'jwtAuth.ttl' => (int) Access::setting('JWT_TTL', '3600'),
+        'multiTenancy.handler' => [Access::class, 'owner'],
+        'authorization.tableHandler' => [Access::class, 'table'],
+        'authorization.columnHandler' => [Access::class, 'column'],
+        'authorization.recordHandler' => [Access::class, 'records'],
+        'validation.tables' => $usersTable,
+        'validation.handler' => [Access::class, 'validate'],
+        'sanitation.tables' => $usersTable,
+        'sanitation.handler' => [Access::class, 'sanitize'],
+        'openApiBase' => '{"info":{"title":"DASH API","version":"1.2.0"}}'
     ]);
     $request = RequestFactory::fromGlobals();
     $api = new Api($config);
     $response = $api->handle($request);
     ResponseUtils::output($response);
-
-    //file_put_contents('request.log',RequestUtils::toString($request)."===\n",FILE_APPEND);
-    //file_put_contents('request.log',ResponseUtils::toString($response)."===\n",FILE_APPEND);
 }

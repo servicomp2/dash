@@ -1,110 +1,119 @@
-# 🚀 DASH-API v1 (PHP 8.4+)
+# DASH API
 
-Bienvenido a la documentación oficial de la API de DASH API. Esta es una API REST dinámica, profesional y altamente segura, protegida por **JWT (JSON Web Tokens)**, con auditoría en tiempo real y 100% compatible con **PHP 8.4**.
+API REST para exponer las tablas de una base de datos MySQL o MariaDB, con inicio de sesión JWT, permisos por usuario, auditoría y borrado lógico. Es un solo archivo PHP (`api.php`) que funciona en hosting compartido.
 
----
+Basada en [PHP-CRUD-API](https://github.com/mevdschee/php-crud-api) de Maurits van der Schee. DASH añade: emisión de tokens al iniciar sesión, reglas de acceso, auditoría, bloqueo por intentos fallidos, borrado lógico con alerta por correo y un SDK de JavaScript.
 
-## 🛠️ Requisitos e Instalación
+## Requisitos
 
-Para asegurar el funcionamiento de todas las características avanzadas (como alertas por email), sigue estos pasos:
+- PHP 8.4 con `pdo_mysql`, `openssl` y `mbstring`.
+- MySQL o MariaDB.
+- Composer (para PHPMailer).
+- Apache con `mod_rewrite` recomendado. Con otro servidor, bloquea el acceso a todo salvo `api.php` y `swagger.html`.
 
-1.  **Dependencias**: Ejecuta `composer install` en la carpeta raíz de la API para instalar **PHPMailer**.
-2.  **Configuración**: Crea o edita el archivo [`.env`](/www/html/api/.env) con tus credenciales de base de Datos y SMTP.
-3.  **Base de Datos**: La API generará automáticamente las tablas `login_attempts` y `api_logs` la primera vez que se ejecute.
+## Instalación
 
----
-
-## 🔒 Seguridad y Autenticación
-
-La API utiliza un esquema de seguridad de triple capa:
-
-1.  **Throttling (Bloqueo de IP)**: Si un usuario falla **3 intentos** de login, su IP será bloqueada por **15 minutos**.
-2.  **Base de Datos**: Verifica las credenciales (`email` y `password`) contra la tabla `users`.
-3.  **JWT (Stateless)**: Una vez logueado, se emite un token firmado. **El token es obligatorio para todas las peticiones de datos.**
-
-### 🔑 Paso 1: Obtener tu Token (Login)
-
-Petición POST al endpoint `/login`:
-**URL:** `http://tudominio/api/api.php/login`
-
-**Cuerpo (JSON):**
-```json
-{
-  "email": "tu-usuario@correo.com",
-  "password": "tu-password-real"
-}
+```bash
+composer install --no-dev
+cp .env.example .env
+php generatekeys.php          # copia JWT_SECRET en .env
+mysql tu_base < schema.sql    # si aún no tienes tabla de usuarios
 ```
 
-### 📡 Paso 2: Autenticación Bearer
+Completa en `.env` los datos de la base. Sin un `JWT_SECRET` de 32 caracteres o más, la API responde 500 y no arranca.
 
-Para cualquier consulta protegida, debes enviar el token en el encabezado estándar **`Authorization`**:
+## Inicio de sesión
 
 ```http
-Authorization: Bearer <TU_TOKEN_AQUÍ>
+POST api.php/login
+{"email": "usuario@dominio.com", "password": "..."}
 ```
 
----
+La respuesta incluye `access_token`. Envíalo en todas las demás peticiones:
 
-## 🛡️ Características Avanzadas (DASH Core)
+```http
+Authorization: Bearer <token>
+```
 
-### 🗑️ Soft Deletes (Borrado Lógico)
-La API detecta automáticamente columnas llamadas `deleted_at`.
--   **Lectura**: Las consultas `GET` filtran automáticamente registros borrados (`deleted_at IS NULL`).
--   **Borrado**: Las peticiones `DELETE` no eliminan datos físicamente; marcan el registro con el tiempo actual.
--   **Alerta**: Cada borrado lógico dispara un **Email de Alerta** vía SMTP al administrador.
+El usuario se comprueba en la base en cada petición: si lo borras o le quitas el rol de administrador, el efecto es inmediato.
 
-### 📝 Auditoría de Transacciones (Logs)
-Cada cambio en la base de Datos (CRUD) se registra doblemente:
-1.  **Tabla `api_logs`**: Guarda quién hizo el cambio, en qué tabla, qué ID y el **JSON completo** de los datos enviados.
-2.  **Archivo `logs/api_transactions.log`**: Un log histórico de acceso rápido con Método, Ruta, Status e IP.
+| Endpoint | Uso |
+|---|---|
+| `POST /login` | Obtener el token |
+| `POST /register` | Crear cuenta (solo con `ALLOW_REGISTER=true`) |
+| `POST /password` | Cambiar la propia contraseña: `email`, `password`, `newPassword` |
+| `GET /me` | Datos del usuario actual |
+| `GET /columns` | Estructura de las tablas (solo lectura) |
+| `GET /status/ping` | Estado |
 
-### ⚙️ Configuración Dinámica (.env)
-Ya no hay datos sensibles "hardcodeados" en el código. Toda la configuración se gestiona desde el archivo [`.env`](file:///var/www/html/api/.env).
+## Permisos
 
-### 🌐 Control de Entornos (Producción vs Desarrollo)
-Puedes controlar la visibilidad de la documentación y el modo depuración desde el archivo `.env`:
--   **Desarrollo**: Usa `APP_ENV=development` para habilitar Swagger, OpenAPI y mensajes de error detallados.
--   **Producción**: Usa `APP_ENV=production` para deshabilitar automáticamente Swagger/OpenAPI y ocultar errores internos.
--   **Override**: Puedes forzar la activación de la documentación en cualquier entorno con `ENABLE_OPENAPI=true`.
+Es administrador quien tiene `role = admin` (configurable con `ROLE_COLUMN` y `ADMIN_ROLE`). Si la tabla de usuarios no tiene esa columna, nadie es administrador.
 
----
+| Recurso | Usuario | Administrador |
+|---|---|---|
+| Su propia fila en `users` | Leer y editar (no `password`, `email`, `role` ni `deleted_at`) | Todo |
+| Otras filas de `users` | Sin acceso | Todo |
+| Contraseñas (hash) | Nunca se devuelven | Nunca se devuelven |
+| `api_logs` | Sin acceso | Solo lectura |
+| `login_attempts` | Sin acceso | Sin acceso |
+| Tablas de `ADMIN_TABLES` | Sin acceso | Todo |
+| Tablas de `READONLY_TABLES` | Solo lectura | Todo |
+| Resto de tablas | Todo | Todo |
 
-## 🚀 Uso de la API (Recursos Dinámicos)
+> **Importante:** el resto de las tablas queda abierto a cualquier usuario autenticado. Para que cada uno vea solo lo suyo, añade a esas tablas una columna de propietario (por ejemplo `user_id`) y pon `OWNER_COLUMN=user_id`. La API la rellena al crear y filtra por ella al leer, editar y borrar. Las tablas que no tengan la columna no se filtran.
 
-DASH-API expone automáticamente todas las tablas de tu base de Datos como recursos REST.
+## Uso de los recursos
 
-### 📋 Operaciones CRUD
-Puedes acceder a cualquier tabla usando la ruta `/records/{nombre_tabla}`.
--   **GET** `/records/usuarios`: Lista registros (excluyendo borrados lógicos).
--   **GET** `/records/usuarios/1`: Detalle del registro con ID 1.
--   **POST** `/records/usuarios`: Crear un nuevo registro.
--   **PUT/PATCH** `/records/usuarios/1`: Actualizar el registro ID 1.
--   **DELETE** `/records/usuarios/1`: Realizar borrado lógico (Soft Delete).
+| Petición | Acción |
+|---|---|
+| `GET /records/{tabla}` | Listar |
+| `GET /records/{tabla}/{id}` | Ver un registro |
+| `POST /records/{tabla}` | Crear |
+| `PUT /records/{tabla}/{id}` | Actualizar solo los campos enviados |
+| `PATCH /records/{tabla}/{id}` | **Sumar** a campos numéricos (no reemplaza) |
+| `DELETE /records/{tabla}/{id}` | Borrar |
 
-### 🔍 Filtrado, Orden y Paginación
-La API permite realizar consultas complejas mediante parámetros en la URL:
+Parámetros: `filter=nombre,eq,Juan` (también `cs`, `sw`, `lt`, `gt`, `in`, `is`), `order=id,desc`, `page=1,20`, `include=id,nombre`, `join=otra_tabla`.
 
-| Parámetro | Ejemplo | Descripción |
-| :--- | :--- | :--- |
-| **Filter** | `?filter=nombre,eq,Juan` | `eq` (igual), `neq` (distinto), `lt` (menor), `gt` (mayor). |
-| **Order** | `?order=id,desc` | Ordena los resultados. |
-| **Page** | `?page=1,20` | Paginación: Página 1, 20 registros por página. |
-| **Search** | `?filter=nombre,like,A%` | Búsqueda por patrón (SQL LIKE). |
+## Contraseñas
 
----
+Al escribir en `users`, la contraseña se valida (mínimo `PASSWORD_MIN_LENGTH`, 12 por defecto) y se cifra. Envíala en texto plano sobre HTTPS; no envíes hashes.
 
-## ⚡ Documentación Interactiva (Swagger)
+## Borrado lógico
 
-Accede a [swagger.html](file:///var/www/html/api/swagger.html) para probar los endpoints:
-1.  Realiza un login para obtener el token.
-2.  Usa el botón **"Authorize"** en la parte superior.
-3.  Pega el token con el formato `Bearer <token>`.
-4.  ¡Listo! Ya puedes consumir los recursos de forma segura.
+En las tablas con columna `deleted_at`, `DELETE` guarda la fecha en lugar de eliminar, y los registros borrados dejan de aparecer en lecturas, ediciones y uniones, también para administradores. Para restaurar uno, vacía `deleted_at` en la base. Un usuario borrado no puede iniciar sesión. Con SMTP configurado se envía una alerta.
 
----
+## Auditoría
 
-> [!IMPORTANT]
-> **Seguridad Crítica**: Nunca compartas tu `JWT_SECRET`. Si sospechas que ha sido comprometido, cámbialo en el `.env` y todos los tokens antiguos quedarán invalidados inmediatamente.
+Cada alta, cambio y borrado se guarda en `api_logs` (usuario, operación, tabla, id y datos). Las contraseñas y los tokens se guardan como `***`. Con `LOG_TRANSACTIONS=true` se escribe además una línea por operación en `LOG_FILE`.
+
+## Bloqueo de inicio de sesión
+
+Tras `LOGIN_MAX_ATTEMPTS` fallos (3) para una cuenta desde una IP, se bloquea durante `LOGIN_LOCKOUT_TIME` segundos (900). Una IP con diez veces ese número de fallos entre varias cuentas también se bloquea. Detrás de un proxy, todas las peticiones pueden llegar con la misma IP.
+
+## Documentación interactiva
+
+Con `APP_ENV=development` o `ENABLE_OPENAPI=true`, abre `swagger.html`. El modo `development` muestra además errores detallados: no lo uses en producción.
+
+## Pruebas
+
+```bash
+composer install
+tests/probar.sh
+```
+
+Levanta una MariaDB temporal y un servidor PHP local, comprueba los permisos, el borrado, el bloqueo y el SDK, y lo cierra todo. No toca tus bases.
+
+## Actualizar desde la versión 1.1
+
+1. Sustituye `api.php` y `dash-api-sdk.js`.
+2. Comprueba que `JWT_SECRET` tiene 32 caracteres o más.
+3. Para tener administradores: `ALTER TABLE users ADD COLUMN role VARCHAR(20) NOT NULL DEFAULT 'user';`
+4. Cambios de comportamiento: los usuarios normales ya no ven la tabla `users` completa; `DELETE` con `deleted_at` ahora funciona; el SDK ya no filtra las respuestas por defecto.
+5. Si versiones anteriores estuvieron en línea: pide cambiar las contraseñas, cambia `JWT_SECRET` y borra las contraseñas que hayan quedado en `api_logs`.
+
+El SDK se documenta en [sdk-readme.md](sdk-readme.md). Licencia en [LICENSE](LICENSE).
 
 ---
 DASH API - Powered by César Rojas Basado en PHP CRUD API de Maurits van der Schee: maurits@vdschee.nl

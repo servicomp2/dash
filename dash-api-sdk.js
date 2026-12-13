@@ -17,7 +17,6 @@
         constructor(baseURL, options = {}) {
             this.baseURL = baseURL.replace(/\/$/, '');
             this.token = options.token || null;
-            this.refreshToken = options.refreshToken || null;
             this.tables = null;
             this.initialized = false;
             
@@ -35,7 +34,9 @@
             
             // Configuración de seguridad
             this.security = {
-                sanitizeResponses: options.sanitize !== false,
+                // Desactivado por defecto: filtrar respuestas altera datos legítimos.
+                // Escapa el texto al pintarlo en la página (textContent).
+                sanitizeResponses: options.sanitize === true,
                 tokenStorage: options.tokenStorage || 'memory', // 'memory', 'session'
                 requestTimeout: options.requestTimeout || 30000,
                 maxRetries: options.maxRetries || 2
@@ -47,7 +48,9 @@
             }
             
             // Auto-descubrimiento
-            if (options.autoDiscover !== false) {
+            // Sin token la API no responde: en ese caso se descubre al iniciar sesión
+            this.autoDiscover = options.autoDiscover !== false;
+            if (this.autoDiscover && this._getStoredToken()) {
                 this.discover().catch(console.warn);
             }
         }
@@ -78,19 +81,26 @@
             }
         }
         
-        async _request(endpoint, method = 'GET', data = null, params = {}, retryCount = 0) {
+        async _request(endpoint, method = 'GET', data = null, params = {}) {
             let url = `${this.baseURL}/${endpoint}`;
             
             // Construir query string
             if (Object.keys(params).length > 0) {
                 const filteredParams = {};
                 for (const [key, value] of Object.entries(params)) {
-                    if (value !== undefined && value !== null && value !== '') {
-                        filteredParams[key] = value;
+                    // Un arreglo se envía como parámetros repetidos (filter=...&filter=...)
+                    for (const item of [].concat(value)) {
+                        if (item !== undefined && item !== null && item !== '') {
+                            (filteredParams[key] = filteredParams[key] || []).push(item);
+                        }
                     }
                 }
-                if (Object.keys(filteredParams).length) {
-                    url += `?${new URLSearchParams(filteredParams).toString()}`;
+                const query = new URLSearchParams();
+                for (const [key, items] of Object.entries(filteredParams)) {
+                    items.forEach(item => query.append(key, item));
+                }
+                if (query.toString()) {
+                    url += `?${query.toString()}`;
                 }
             }
             
@@ -120,12 +130,9 @@
                 const response = await fetch(url, config);
                 clearTimeout(timeoutId);
                 
-                // Manejo especial para 401 (token expirado)
-                if (response.status === 401 && retryCount < this.security.maxRetries && this.refreshToken) {
-                    const refreshed = await this._refreshToken();
-                    if (refreshed) {
-                        return this._request(endpoint, method, data, params, retryCount + 1);
-                    }
+                // Token caducado o no válido: hay que volver a iniciar sesión
+                if (response.status === 401) {
+                    this._clearToken();
                 }
                 
                 const result = await response.json();
@@ -172,27 +179,6 @@
                 return sanitized;
             }
             return obj;
-        }
-        
-        async _refreshToken() {
-            if (!this.refreshToken) return false;
-            
-            try {
-                const response = await fetch(`${this.baseURL}/refresh`, {
-                    method: 'POST',
-                    headers: { 'Authorization': `Bearer ${this.refreshToken}` }
-                });
-                
-                if (response.ok) {
-                    const data = await response.json();
-                    this._storeToken(data.access_token);
-                    this.refreshToken = data.refresh_token;
-                    return true;
-                }
-            } catch (e) {
-                console.error('Refresh token failed:', e);
-            }
-            return false;
         }
         
         // ========== AUTO-DESCUBRIMIENTO ==========
@@ -270,16 +256,18 @@
                     
                     // Soporte para filtros estilo objeto
                     if (options.where && typeof options.where === 'object') {
-                        const filters = [];
-                        let i = 0;
+                        const filters = [].concat(params.filter || []);
                         for (const [col, val] of Object.entries(options.where)) {
                             filters.push(`${col},eq,${val}`);
                         }
                         if (filters.length) params.filter = filters;
                     }
                     
+                    // La caché solo guarda el listado completo, nunca consultas filtradas
+                    const cacheable = Object.keys(params).length === 0;
+                    
                     // Usar caché si está disponible en tiempo real
-                    if (self.realtime.enabled && self.realtime.store.has(tableName)) {
+                    if (cacheable && self.realtime.enabled && self.realtime.store.has(tableName)) {
                         const cached = self.realtime.store.get(tableName);
                         if (cached && (!options.forceRefresh)) {
                             return { records: cached, cached: true };
@@ -289,7 +277,7 @@
                     const result = await self._request(`records/${tableName}`, 'GET', null, params);
                     
                     // Actualizar caché local
-                    if (self.realtime.enabled && result.records) {
+                    if (cacheable && self.realtime.enabled && result.records) {
                         self.realtime.store.set(tableName, result.records);
                         self.realtime.lastSync.set(tableName, Date.now());
                     }
@@ -339,7 +327,7 @@
                         if (self.realtime.enabled && self.realtime.mode === 'optimistic') {
                             const currentData = self.realtime.store.get(tableName) || [];
                             const updatedData = currentData.map(record => 
-                                record.id === tempId ? { ...result, _synced: true } : record
+                                record.id === tempId ? { ...data, id: result, _synced: true } : record
                             );
                             self.realtime.store.set(tableName, updatedData);
                             self.realtime.pendingOperations.delete(tempId);
@@ -424,8 +412,13 @@
                     }
                 },
                 
-                // Actualización parcial (PATCH)
+                // Actualización parcial: PUT solo cambia los campos enviados
                 actualizarParcial: async (id, data) => {
+                    return await self._request(`records/${tableName}/${id}`, 'PUT', data);
+                },
+                
+                // Suma (o resta) a campos numéricos
+                incrementar: async (id, data) => {
                     return await self._request(`records/${tableName}/${id}`, 'PATCH', data);
                 },
                 
@@ -553,11 +546,10 @@
                 if (!this.realtime.activePolls.has(tableName)) return;
                 
                 try {
-                    // Usar timestamp para detectar cambios
-                    const lastSync = this.realtime.lastSync.get(tableName) || 0;
+                    // Leer los datos anteriores antes de que listar() renueve la caché
+                    const oldData = this.realtime.store.get(tableName);
                     const result = await this[tableName].listar({ forceRefresh: true });
                     const newData = result.records || result;
-                    const oldData = this.realtime.store.get(tableName);
                     
                     // Verificar si hubo cambios (comparación profunda simplificada)
                     if (JSON.stringify(newData) !== JSON.stringify(oldData)) {
@@ -603,9 +595,9 @@
                 
                 if (result.access_token) {
                     this._storeToken(result.access_token);
-                    this.refreshToken = result.refresh_token || null;
-                } else if (result.token) {
-                    this._storeToken(result.token);
+                    if (this.autoDiscover) {
+                        await this.discover(true);
+                    }
                 }
                 
                 return result;
@@ -618,7 +610,6 @@
                     // Ignorar error en logout
                 }
                 this._clearToken();
-                this.refreshToken = null;
                 
                 // Limpiar caché local
                 this.realtime.store.clear();
@@ -669,8 +660,10 @@
             }
         }
         
-        async clearCache() {
-            return await this._request('cache/clear', 'GET');
+        // Vacía la caché local
+        clearCache() {
+            this.realtime.store.clear();
+            this.realtime.lastSync.clear();
         }
         
         stopRealtime() {

@@ -54,11 +54,11 @@ const api = new DASH_API('https://tudominio.com/api');
 ```javascript
 const api = new DASH_API('https://tudominio.com/api', {
     autoDiscover: true,           // Auto-descubrimiento (default: true)
-    realtime: true,               // Habilitar tiempo real (default: false)
+    realtime: true,               // Habilitar tiempo real (default: true)
     realtimeMode: 'polling',      // 'polling' o 'optimistic'
     pollingInterval: 3000,        // Intervalo de polling en ms
     tokenStorage: 'memory',       // 'memory' o 'session'
-    sanitize: true,               // Sanitizar respuestas
+    sanitize: false,              // Filtrar HTML de las respuestas (default: false)
     requestTimeout: 30000,        // Timeout en ms
     maxRetries: 2                 // Intentos máximos
 });
@@ -69,11 +69,11 @@ const api = new DASH_API('https://tudominio.com/api', {
 | Parámetro | Tipo | Default | Descripción |
 |-----------|------|---------|-------------|
 | autoDiscover | boolean | true | Detecta tablas automáticamente |
-| realtime | boolean | false | Habilita modo tiempo real |
+| realtime | boolean | true | Habilita modo tiempo real |
 | realtimeMode | string | 'polling' | 'polling' o 'optimistic' |
 | pollingInterval | number | 3000 | Intervalo de actualización (ms) |
 | tokenStorage | string | 'memory' | 'memory' o 'session' |
-| sanitize | boolean | true | Previene ataques XSS |
+| sanitize | boolean | false | Elimina scripts de las respuestas; puede alterar texto legítimo |
 | requestTimeout | number | 30000 | Timeout de peticiones |
 | maxRetries | number | 2 | Reintentos en caso de error |
 
@@ -112,8 +112,7 @@ await api.auth.logout();
 ```javascript
 const nuevoUsuario = await api.auth.register({
     email: 'nuevo@ejemplo.com',
-    password: 'MiPassword123',
-    nombre: 'Juan Pérez'
+    password: 'MiPassword123'
 });
 ```
 
@@ -326,7 +325,7 @@ const usuarios = await api.usuarios.listar({
 ```javascript
 const api = new DASH_API('https://tudominio.com/api', {
     tokenStorage: 'memory',    // No persiste el token
-    sanitize: true,            // Sanitiza respuestas
+    sanitize: false,           // No sustituye a escapar el texto al pintarlo
     requestTimeout: 10000,     // Timeout agresivo
     maxRetries: 1              // Solo un reintento
 });
@@ -565,7 +564,7 @@ new DASH_API(baseURL, options)
 | `getDatabaseStructure()` | Obtiene estructura completa de la BD |
 | `getTableStructure(tableName)` | Obtiene estructura de una tabla |
 | `ping()` | Verifica conectividad con el servidor |
-| `clearCache()` | Limpia caché del servidor |
+| `clearCache()` | Vacía la caché local |
 | `stopRealtime()` | Detiene actualizaciones en tiempo real |
 | `startRealtime(interval)` | Inicia tiempo real con intervalo personalizado |
 
@@ -589,6 +588,7 @@ new DASH_API(baseURL, options)
 | `crear(data)` | Crea un registro |
 | `actualizar(id, data)` | Actualiza un registro |
 | `actualizarParcial(id, data)` | Actualización parcial |
+| `incrementar(id, data)` | Suma o resta a campos numéricos |
 | `eliminar(id)` | Elimina un registro |
 | `on(callback)` | Suscribe a cambios en tiempo real |
 | `info()` | Obtiene metadata de la tabla |
@@ -639,3 +639,7 @@ Creado por César Rojas para DASH-API
 ## 🤝 Soporte
 
 Para reportar problemas o sugerir mejoras, aescribe a servicomp.cesar@gmail.com.
+
+## Permisos
+
+El SDK solo ve lo que permita la API al usuario que inició sesión (ver README.md). Las tablas se descubren después de `auth.login()`, así que espera a que termine antes de usarlas. `auth.register()` requiere `ALLOW_REGISTER=true`.
